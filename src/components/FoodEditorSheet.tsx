@@ -8,12 +8,13 @@ type Props = {
   open: boolean;
   food: Food | null;
   initialName?: string;
+  initialKcal?: number;
   onClose: () => void;
   onSaved: (food: Food) => void;
   onDeleted: () => void;
 };
 
-export function FoodEditorSheet({ open, food, initialName, onClose, onSaved, onDeleted }: Props) {
+export function FoodEditorSheet({ open, food, initialName, initialKcal, onClose, onSaved, onDeleted }: Props) {
   const [categories, setCategories] = useState<Category[]>([]);
   const [allTags, setAllTags] = useState<TagCount[]>([]);
   const [name, setName] = useState("");
@@ -47,7 +48,7 @@ export function FoodEditorSheet({ open, food, initialName, onClose, onSaved, onD
     } else {
       setName(initialName ?? "");
       setCategoryId(null);
-      setKcal("");
+      setKcal(initialKcal != null && initialKcal > 0 ? String(Math.round(initialKcal)) : "");
       setProtein("");
       setFat("");
       setCarbs("");
@@ -56,7 +57,7 @@ export function FoodEditorSheet({ open, food, initialName, onClose, onSaved, onD
     }
     api.listCategories().then(setCategories).catch(() => {});
     api.listTags().then(setAllTags).catch(() => {});
-  }, [open, food, initialName]);
+  }, [open, food, initialName, initialKcal]);
 
   const addTag = (raw: string) => {
     const t = raw.trim().replace(/^#/, "");

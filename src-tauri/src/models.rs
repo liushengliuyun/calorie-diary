@@ -9,7 +9,7 @@ pub struct Category {
     pub food_count: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct Food {
     pub id: i64,
     pub name: String,
@@ -36,6 +36,16 @@ pub struct FoodInput {
     pub note: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+/// One food item returned by the vision model for a photo.
+/// `matched` is the local food-library entry it was mapped to, if any.
+#[derive(Debug, Serialize)]
+pub struct RecognizedItem {
+    pub name: String,
+    pub grams: f64,
+    pub kcal_per_100g: f64,
+    pub matched: Option<Food>,
 }
 
 #[derive(Debug, Serialize)]

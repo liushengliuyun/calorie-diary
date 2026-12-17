@@ -1,10 +1,22 @@
 import { useEffect, useState } from "react";
-import { Info, RotateCcw, Target } from "lucide-react";
+import { Camera, Info, RotateCcw, Save, Target } from "lucide-react";
 import { api, errMsg } from "../api";
 import { parseNumber } from "../lib/format";
 import { useToast } from "../components/Toast";
 
 const PRESETS = [1500, 1800, 2000, 2200];
+
+const AI_BASE_DEFAULT = "https://open.bigmodel.cn/api/paas/v4";
+const AI_MODEL_DEFAULT = "glm-4.6v-flash";
+const AI_PRESETS = [
+  { key: "zhipu", label: "智谱 GLM-4.6V-Flash（免费）", base: AI_BASE_DEFAULT, model: AI_MODEL_DEFAULT },
+  {
+    key: "dashscope",
+    label: "阿里云百炼 Qwen-VL",
+    base: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-vl-plus",
+  },
+];
 
 export function SettingsPage() {
   const toast = useToast();
@@ -12,6 +24,11 @@ export function SettingsPage() {
   const [effective, setEffective] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [aiBase, setAiBase] = useState(AI_BASE_DEFAULT);
+  const [aiModel, setAiModel] = useState(AI_MODEL_DEFAULT);
+  const [aiKey, setAiKey] = useState("");
+  const [aiShowKey, setAiShowKey] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
 
   useEffect(() => {
     api
@@ -24,7 +41,52 @@ export function SettingsPage() {
         }
       })
       .catch(() => {});
+    api
+      .getSetting("ai_base_url")
+      .then((v) => {
+        if (v && v.trim()) setAiBase(v.trim());
+      })
+      .catch(() => {});
+    api
+      .getSetting("ai_model")
+      .then((v) => {
+        if (v && v.trim()) setAiModel(v.trim());
+      })
+      .catch(() => {});
+    api
+      .getSetting("ai_api_key")
+      .then((v) => {
+        if (v) setAiKey(v);
+      })
+      .catch(() => {});
   }, []);
+
+  const saveAi = async () => {
+    const base = aiBase.trim();
+    const model = aiModel.trim();
+    if (!/^https?:\/\/.+/.test(base)) {
+      toast("接口地址需以 http:// 或 https:// 开头", "error");
+      return;
+    }
+    if (!model) {
+      toast("请填写模型名称", "error");
+      return;
+    }
+    setAiSaving(true);
+    try {
+      await api.setSetting("ai_base_url", base);
+      await api.setSetting("ai_model", model);
+      await api.setSetting("ai_api_key", aiKey.trim());
+      setAiBase(base);
+      setAiModel(model);
+      setAiKey(aiKey.trim());
+      toast("拍照识别设置已保存");
+    } catch (e) {
+      toast(errMsg(e), "error");
+    } finally {
+      setAiSaving(false);
+    }
+  };
 
   const saveGoal = async (raw: string) => {
     const n = parseNumber(raw);
@@ -104,6 +166,81 @@ export function SettingsPage() {
 
       <section className="card setting-card">
         <h2 className="setting-title">
+          <Camera size={18} /> 拍照识别（AI）
+        </h2>
+        <p className="setting-note">
+          在「今日」页拍照或选图后，照片会发送到下面配置的识别服务来估算食物与热量。API Key 仅保存在本机。
+        </p>
+        <div className="chip-row">
+          {AI_PRESETS.map((p) => (
+            <button
+              key={p.key}
+              className={`chip${aiBase.trim() === p.base && aiModel.trim() === p.model ? " active" : ""}`}
+              onClick={() => {
+                setAiBase(p.base);
+                setAiModel(p.model);
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        <label className="field">
+          <span className="field-label">
+            接口地址 <small>Base URL，OpenAI 兼容格式</small>
+          </span>
+          <input
+            className="input"
+            value={aiBase}
+            placeholder={AI_BASE_DEFAULT}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            onChange={(e) => setAiBase(e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">模型</span>
+          <input
+            className="input"
+            value={aiModel}
+            placeholder={AI_MODEL_DEFAULT}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            onChange={(e) => setAiModel(e.target.value)}
+          />
+        </label>
+        <div className="field">
+          <span className="field-label">
+            API Key <small>仅保存在本机</small>
+          </span>
+          <div className="tag-input-row">
+            <input
+              className="input"
+              type={aiShowKey ? "text" : "password"}
+              value={aiKey}
+              placeholder="粘贴你的 API Key"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => setAiKey(e.target.value)}
+            />
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setAiShowKey((v) => !v)}>
+              {aiShowKey ? "隐藏" : "显示"}
+            </button>
+          </div>
+        </div>
+        <button className="btn btn-primary" onClick={saveAi} disabled={aiSaving}>
+          <Save size={16} /> {aiSaving ? "保存中…" : "保存识别设置"}
+        </button>
+        <p className="hint">
+          当前：{aiKey.trim() ? "已填写 API Key" : "未填写 API Key（拍照识别不可用）"} · 模型{" "}
+          {aiModel.trim() || AI_MODEL_DEFAULT}。智谱 GLM-4.6V-Flash 免费且国内直连；也可以点上面的预设换成阿里云百炼（Qwen-VL，有新人免费额度），或手动填写其它 OpenAI 兼容的视觉模型服务。
+        </p>
+      </section>
+
+      <section className="card setting-card">
+        <h2 className="setting-title">
           <RotateCcw size={18} /> 食材库数据
         </h2>
         <p className="setting-note">
@@ -125,7 +262,7 @@ export function SettingsPage() {
             内置食材的热量为常见参考值（参考《中国食物成分表》及 USDA），仅供日常估算；可在食材库中随时修改，或添加自己的食材和标签。
           </li>
         </ul>
-        <div className="version-line">热量日记 v1.0.0</div>
+        <div className="version-line">热量日记 v1.1.0</div>
       </section>
     </div>
   );

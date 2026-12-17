@@ -15,7 +15,10 @@
   - 总摄入、记录日均、记录天数、达标天数（未超目标）、超标天数。
   - 柱状趋势图：点按 / 悬停柱子看当天（当月）明细；超出目标的柱子标红并带图例；虚线为目标参考线；可切换成表格「明细」。
   - **分类构成**、**标签构成**（按食材分类 / 标签统计热量与占比；多标签食材各标签都计入，故占比之和可能超过 100%；未打标签的会单列），以及**食材排行**（前 10）。
-- **设置**：每日热量目标（预设或自定义）、恢复内置食材、数据说明。
+- **拍照识别（AI）**：在「今日」页点「拍照识别食物」，拍照或从相册选图 → 本机压缩到约 1024 像素 → 调用 OpenAI 兼容的视觉模型识别食物并估算克数 / 热量 → 结果先列成可编辑草稿（匹配本地食材库，不匹配的可从食材库选择或一键新建食材；克数、勾选、餐次都能改）→ 确认后写入当天记录。
+  - 默认预填智谱 **GLM-4.6V-Flash**（官方免费、国内直连）；也可在设置里一键切到阿里云百炼 Qwen-VL 或手动填写任意 OpenAI 兼容的视觉模型接口、模型名与 API Key。
+  - API Key 只保存在本机 SQLite（设置页填写，不硬编码、不进仓库）；未填写 Key 时其它功能不受影响，识别会提示去设置。
+- **设置**：每日热量目标（预设或自定义）、拍照识别（接口地址 / 模型 / API Key）、恢复内置食材、数据说明。
 - 自带浅色 / 深色主题（跟随系统）。
 - 数据完全本地存储（SQLite），不联网、不上传。
 
@@ -24,7 +27,7 @@
 | 层 | 技术 |
 |---|---|
 | 前端 | React 19 + TypeScript + Vite 8 + lucide-react；图表为自绘 SVG / CSS，无图表库 |
-| 后端 | Rust（Tauri 2）+ rusqlite（bundled SQLite）+ chrono |
+| 后端 | Rust（Tauri 2）+ rusqlite（bundled SQLite）+ chrono；拍照识别用 reqwest + rustls（内置 Mozilla 根证书，不依赖 OpenSSL / 系统信任库）调用 OpenAI 兼容接口 |
 | 存储 | `app_data_dir()/calorie.db`（Android 为应用私有目录） |
 
 **设计要点**
@@ -99,7 +102,7 @@ npx tauri android build --apk --target aarch64
 src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
 ```
 
-已构建好的 v1.0.0 签名 APK 见 GitHub Releases 页面（附件 `CalorieDiary-v1.0.0-arm64.apk`）。
+已构建好的签名 APK 见 GitHub Releases 页面（最新：`CalorieDiary-v1.1.0-arm64.apk`；v1.0.0 也保留）。
 
 安装到手机（开启 USB 调试后）：`adb install -r <apk路径>`，或把 APK 发到手机上直接点击安装。
 
@@ -118,12 +121,23 @@ src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-rele
 - `app/src/main/java/com/caloriediary/app/MainActivity.kt`：`enableEdgeToEdge()` 后按系统栏 + 输入法 insets 给根视图加 padding，避免全面屏手势/状态栏/键盘遮挡界面（Android WebView 对 CSS `env(safe-area-inset-*)` 支持不可靠）。
 - `app/src/main/res/values/strings.xml`：应用名「热量日记」。
 
+## 拍照识别说明
+
+- 识别流程：前端把图片缩到最长边 1024 px 的 JPEG（约 20–80 KB）→ base64 交给 Rust command `recognize_food_image` → Rust 按设置里的 Base URL / 模型 / API Key 调用 `{Base URL}/chat/completions` → 解析模型返回的 JSON 数组 → 用「去掉括号后缀的精确匹配 + 同义词表」映射到本地食材库（如 米饭→米饭（蒸）、西红柿→番茄、煎蛋→鸡蛋）。
+- 匹配不到 AI 给的名字时，草稿里可以直接「从食材库选择」或「新建食材」（名称与 AI 估算热量已预填）。
+- 提示词要求模型只输出 `[{"name","grams","kcal_per_100g"}]`；解析器容忍 Markdown 代码块、对象包裹、字符串数字（如 "约 120 克"）并做范围清洗。
+- 默认模型 `glm-4.6v-flash`（智谱免费视觉模型）。对 `glm-4.6v*` / `glm-4.5v*` / `glm-5*` 模型，请求体会附带 `"thinking": {"type": "disabled"}`，避免思考模式拖慢速度、占用输出；其它服务商不发送该字段，避免被拒。
+- AI 判断克数误差可能较大（±30% 以上），所以流程必须经人工确认，不会自动入账。
+- 测试：Rust 侧有解析 / 匹配 / URL 与图片校验 / 无 Key 提前报错的单测；桌面端 e2e 用本地 mock 服务（`Tools/e2e/mock-vision.mjs`，不在仓库里）跑通了 识别→新建食材→改克数→勾选→入账、错误地址、无 Key 各路径。
+
 ## 内置数据说明
 
 内置食材热量与营养素为每 100 克可食部的常见参考值，用于日常估算，不构成医学或营养处方；可在食材库中随时修改或添加自己的数据。
 
 ## 后续可扩展
 
+- 拍照识别结果写入「已识别」来源标记 / 识别历史
+- 拍营养成分表自动新建食材
 - 数据备份 / 导出导入（JSON / CSV）
 - 份量常用单位（如「1 个鸡蛋 ≈ 50 克」）
 - 营养素（蛋白 / 脂肪 / 碳水）目标与趋势

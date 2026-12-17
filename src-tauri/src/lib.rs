@@ -41,7 +41,8 @@ pub fn run() {
             commands::get_logs_by_date,
             commands::analyze,
             commands::get_setting,
-            commands::set_setting
+            commands::set_setting,
+            commands::recognize_food_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running 热量日记");
@@ -339,5 +340,140 @@ mod tests {
         assert_eq!(restored, 2);
         assert_eq!(list_foods_impl(&c, None, None, None).unwrap().len(), total);
         assert_eq!(get_logs_by_date_impl(&c, "2026-06-01").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recognition_parser_handles_loose_model_output() {
+        // plain JSON array
+        let items =
+            parse_recognition_content(r#"[{"name":"米饭","grams":150,"kcal_per_100g":116}]"#)
+                .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0],
+            RawRecognizedItem { name: "米饭".into(), grams: 150.0, kcal_per_100g: 116.0 }
+        );
+
+        // fenced code block + preamble + string numbers with units + nameless item
+        let text = "识别结果如下：\n```json\n[{\"name\":\"鸡胸肉\",\"grams\":\"约 120 克\",\"kcal_per_100g\":\"133\"},{\"name\":\"  \",\"grams\":50},{\"name\":\"西兰花\",\"weight\":80,\"kcal\":36}]\n```";
+        let items = parse_recognition_content(text).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "鸡胸肉");
+        assert_eq!(items[0].grams, 120.0);
+        assert_eq!(items[0].kcal_per_100g, 133.0);
+        assert_eq!(items[1].name, "西兰花");
+        assert_eq!(items[1].grams, 80.0);
+
+        // object wrapper + clamping
+        let wrapped = r#"{"items":[{"name":"苹果","grams":0,"kcal_per_100g":99999}]}"#;
+        let items = parse_recognition_content(wrapped).unwrap();
+        assert_eq!(items[0].grams, 1.0);
+        assert_eq!(items[0].kcal_per_100g, 9000.0);
+
+        // single object without kcal
+        let single = parse_recognition_content(r#"{"name":"香蕉","grams":100}"#).unwrap();
+        assert_eq!(single[0].name, "香蕉");
+        assert_eq!(single[0].kcal_per_100g, 0.0);
+
+        // invalid / empty
+        assert!(parse_recognition_content("抱歉，我无法识别").is_err());
+        assert!(parse_recognition_content("[]").is_err());
+        assert!(parse_recognition_content("[{\"name\":\"\"}]").is_err());
+    }
+
+    #[test]
+    fn recognition_food_matching_uses_brackets_and_aliases() {
+        let conn = test_conn();
+        let m = |name: &str| match_food_impl(&conn, name).unwrap().map(|f| f.name);
+        assert_eq!(m("米饭").as_deref(), Some("米饭（蒸）"));
+        assert_eq!(m("米饭(蒸)").as_deref(), Some("米饭（蒸）"));
+        assert_eq!(m(" 米饭 （碗） ").as_deref(), Some("米饭（蒸）"));
+        assert_eq!(m("西红柿").as_deref(), Some("番茄"));
+        assert_eq!(m("番茄炒蛋"), None);
+        assert_eq!(m("煎蛋").as_deref(), Some("鸡蛋"));
+        assert_eq!(m("牛奶").as_deref(), Some("全脂牛奶"));
+        assert_eq!(m("包菜").as_deref(), Some("卷心菜"));
+        assert_eq!(m("苹果（1个）").as_deref(), Some("苹果"));
+        assert_eq!(m("苹果").as_deref(), Some("苹果"));
+        assert_eq!(m("西兰花").as_deref(), Some("西兰花"));
+        assert_eq!(m("不存在的食物"), None);
+        assert_eq!(m(""), None);
+        // Exact match wins over alias-style partial names.
+        assert_eq!(m("番茄酱").as_deref(), Some("番茄酱"));
+        assert_eq!(m("鸡蛋黄").as_deref(), Some("鸡蛋黄"));
+        assert_eq!(m("鸡胸脯肉").as_deref(), Some("鸡胸肉"));
+
+        // Archived foods are not matched.
+        let egg = food_by_name(&conn, "鸡蛋");
+        add_log_impl(&conn, "2026-06-01", "breakfast", egg, 50.0).unwrap();
+        delete_food_impl(&conn, egg).unwrap();
+        assert_eq!(m("煎蛋"), None);
+    }
+
+    #[test]
+    fn recognition_url_config_and_image_validation() {
+        assert_eq!(
+            chat_completions_url("https://open.bigmodel.cn/api/paas/v4").unwrap(),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://x.y/v1/").unwrap(),
+            "https://x.y/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://x.y/v1/chat/completions").unwrap(),
+            "https://x.y/v1/chat/completions"
+        );
+        assert!(chat_completions_url("ftp://x").is_err());
+        assert!(chat_completions_url("").is_err());
+
+        assert!(validate_image_base64("").is_err());
+        assert!(validate_image_base64("not base64!!").is_err());
+        let huge = "A".repeat(8 * 1024 * 1024 + 1);
+        assert!(validate_image_base64(&huge).is_err());
+        assert!(validate_image_base64("aGVsbG8=").is_ok());
+
+        let conn = test_conn();
+        let (base, model, key) = ai_config(&conn).unwrap();
+        assert_eq!(base, DEFAULT_AI_BASE_URL);
+        assert_eq!(model, DEFAULT_AI_MODEL);
+        assert!(key.is_empty());
+        set_setting_impl(&conn, "ai_base_url", " https://example.com/v1 ").unwrap();
+        set_setting_impl(&conn, "ai_model", "my-vl").unwrap();
+        set_setting_impl(&conn, "ai_api_key", " sk-test ").unwrap();
+        let (base, model, key) = ai_config(&conn).unwrap();
+        assert_eq!(base, "https://example.com/v1");
+        assert_eq!(model, "my-vl");
+        assert_eq!(key, "sk-test");
+    }
+
+    #[test]
+    fn recognition_request_body_disables_thinking_only_for_glm_multimodal() {
+        let body = build_vision_request_body("glm-4.6v-flash", "aGVsbG8=");
+        assert_eq!(body["model"], "glm-4.6v-flash");
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["stream"], false);
+        assert_eq!(
+            body["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,aGVsbG8="
+        );
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
+        assert!(body["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("JSON"));
+
+        let other = build_vision_request_body("qwen-vl-plus", "aGVsbG8=");
+        assert!(other.get("thinking").is_none());
+        let old_glm = build_vision_request_body("glm-4v-flash", "aGVsbG8=");
+        assert!(old_glm.get("thinking").is_none());
+    }
+
+    #[test]
+    fn recognition_without_key_fails_before_network() {
+        let conn = std::sync::Mutex::new(test_conn());
+        let err = tauri::async_runtime::block_on(recognize_food_image_impl(&conn, "aGVsbG8="))
+            .unwrap_err();
+        assert!(err.contains("API Key"), "unexpected error: {err}");
     }
 }

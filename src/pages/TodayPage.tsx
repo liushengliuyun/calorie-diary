@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { Camera, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { api, errMsg, type Food, type LogEntry, type MealKey } from "../api";
 import { addDaysISO, monthDayCN, todayISO, weekdayCN } from "../lib/date";
 import { fmtInt, fmtNum, MEALS, mealLabel, parseNumber } from "../lib/format";
 import { Sheet } from "../components/Sheet";
 import { FoodPickerSheet } from "../components/FoodPickerSheet";
 import { FoodEditorSheet } from "../components/FoodEditorSheet";
+import { RecognitionSheet } from "../components/RecognitionSheet";
 import { useToast } from "../components/Toast";
 
 export function TodayPage() {
@@ -21,6 +22,7 @@ export function TodayPage() {
   const [newFoodOpen, setNewFoodOpen] = useState(false);
   const [newFoodName, setNewFoodName] = useState("");
   const [editLog, setEditLog] = useState<LogEntry | null>(null);
+  const [recognizeOpen, setRecognizeOpen] = useState(false);
 
   const loadLogs = useCallback(() => {
     api
@@ -145,6 +147,17 @@ export function TodayPage() {
         </div>
       </div>
 
+      <button className="card scan-btn" onClick={() => setRecognizeOpen(true)}>
+        <span className="scan-ic">
+          <Camera size={20} />
+        </span>
+        <span className="scan-text">
+          <span className="scan-title">拍照识别食物</span>
+          <span className="scan-sub">拍一张照片，AI 帮你识别食材并估算份量与热量</span>
+        </span>
+        <ChevronRight size={18} className="scan-arrow" />
+      </button>
+
       {MEALS.map((meal) => {
         const entries = byMeal[meal.key];
         const sum = entries.reduce((s, e) => s + e.kcal, 0);
@@ -226,6 +239,17 @@ export function TodayPage() {
           }}
         />
       )}
+
+      <RecognitionSheet
+        open={recognizeOpen}
+        date={date}
+        onClose={() => setRecognizeOpen(false)}
+        onDone={(count, meal) => {
+          setRecognizeOpen(false);
+          loadLogs();
+          toast(`已添加 ${count} 项到${mealLabel(meal)}`);
+        }}
+      />
 
       {editLog && (
         <EditLogSheet

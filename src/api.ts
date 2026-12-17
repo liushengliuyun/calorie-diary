@@ -65,8 +65,14 @@ export type BreakdownRow = {
   percent: number;
 };
 
-export type AnalysisResult = {
-  from: string;
+export type RecognizedItem = {
+  name: string;
+  grams: number;
+  kcal_per_100g: number;
+  matched: Food | null;
+};
+
+export type AnalysisResult = {  from: string;
   to: string;
   granularity: "day" | "month";
   total_kcal: number;
@@ -117,6 +123,9 @@ export const api = {
 
   analyze: (from: string, to: string, granularity: "day" | "month") =>
     invoke<AnalysisResult>("analyze", { from, to, granularity }),
+
+  recognizeFoodImage: (imageBase64: string) =>
+    invoke<RecognizedItem[]>("recognize_food_image", { imageBase64 }),
 
   getSetting: (key: string) => invoke<string | null>("get_setting", { key }),
   setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),

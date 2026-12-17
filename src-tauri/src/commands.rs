@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
 use rusqlite::types::Value;
@@ -770,6 +771,468 @@ pub fn set_setting_impl(conn: &Connection, key: &str, value: &str) -> Result<(),
     Ok(())
 }
 
+// ───────────────────────────── Photo recognition (AI) ─────────────────────────────
+
+pub const DEFAULT_AI_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
+pub const DEFAULT_AI_MODEL: &str = "glm-4.6v-flash";
+const MAX_IMAGE_BASE64_LEN: usize = 8 * 1024 * 1024; // ~6 MB of image bytes
+const MAX_RECOGNIZED_ITEMS: usize = 12;
+
+const RECOGNITION_PROMPT: &str = "请识别这张照片里的食物，按中式日常饮食的常见名称拆分（如米饭、鸡蛋、鸡胸肉、西兰花、苹果、牛奶等），估算每种食物在照片中的可食部重量（克）以及每 100 克的热量（大卡）。只输出一个 JSON 数组，不要输出任何解释文字或 Markdown 代码块。格式示例：[{\"name\":\"米饭\",\"grams\":150,\"kcal_per_100g\":116},{\"name\":\"鸡胸肉\",\"grams\":120,\"kcal_per_100g\":133}]。要求：name 用简短常见的中文食物名；grams 为数字，按照片里的份量合理估算；kcal_per_100g 为数字，用常见参考值；最多 10 项；看不清或不确定的不要编造。";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawRecognizedItem {
+    pub name: String,
+    pub grams: f64,
+    pub kcal_per_100g: f64,
+}
+
+/// (base_url, model, api_key) from settings, with built-in defaults.
+pub fn ai_config(conn: &Connection) -> Result<(String, String, String), String> {
+    let base = get_setting_impl(conn, "ai_base_url")?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_AI_BASE_URL.to_string());
+    let model = get_setting_impl(conn, "ai_model")?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_AI_MODEL.to_string());
+    let key = get_setting_impl(conn, "ai_api_key")?.unwrap_or_default();
+    Ok((base.trim().to_string(), model.trim().to_string(), key.trim().to_string()))
+}
+
+/// Accepts an OpenAI-compatible base URL (e.g. `https://.../v1`) and returns
+/// the chat-completions endpoint.
+pub fn chat_completions_url(base: &str) -> Result<String, String> {
+    let base = base.trim().trim_end_matches('/');
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return Err("AI 接口地址需以 http:// 或 https:// 开头".into());
+    }
+    if base.ends_with("/chat/completions") {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base}/chat/completions"))
+    }
+}
+
+pub fn validate_image_base64(b64: &str) -> Result<(), String> {
+    let b = b64.trim();
+    if b.is_empty() {
+        return Err("图片数据为空".into());
+    }
+    if b.len() > MAX_IMAGE_BASE64_LEN {
+        return Err("图片过大（超过约 6MB），请压缩后重试".into());
+    }
+    if !b
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
+    {
+        return Err("图片数据格式无效".into());
+    }
+    Ok(())
+}
+
+fn loose_number(v: &serde_json::Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    let s = v.as_str()?;
+    let mut num = String::new();
+    for ch in s.trim().chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+        } else if num.is_empty()
+            && (ch == '-' || ch == '约' || ch == '~' || ch == '≈' || ch.is_whitespace())
+        {
+            // skip decorations / whitespace before the number
+        } else {
+            break;
+        }
+    }
+    num.parse::<f64>().ok()
+}
+
+/// Parse the model's text answer (a JSON array, possibly inside code fences or
+/// wrapped in an object) into sanitized food items.
+pub fn parse_recognition_content(content: &str) -> Result<Vec<RawRecognizedItem>, String> {
+    let trimmed = content.trim();
+    let mut parsed: Option<serde_json::Value> = serde_json::from_str(trimmed).ok();
+    if parsed.is_none() {
+        let cleaned: String = trimmed
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("```"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parsed = serde_json::from_str(cleaned.trim()).ok();
+        if parsed.is_none() {
+            if let (Some(s), Some(e)) = (cleaned.find('['), cleaned.rfind(']')) {
+                if e > s {
+                    parsed = serde_json::from_str(&cleaned[s..=e]).ok();
+                }
+            }
+        }
+        if parsed.is_none() {
+            if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
+                if e > s {
+                    parsed = serde_json::from_str(&cleaned[s..=e]).ok();
+                }
+            }
+        }
+    }
+    let value = parsed.ok_or_else(|| "无法解析识别结果（模型返回的不是 JSON）".to_string())?;
+    let arr: Vec<serde_json::Value> = match value {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(o) => {
+            let mut found = None;
+            for k in ["items", "foods", "data", "result", "results"] {
+                if let Some(serde_json::Value::Array(a)) = o.get(k) {
+                    found = Some(a.clone());
+                    break;
+                }
+            }
+            match found {
+                Some(a) => a,
+                None => vec![serde_json::Value::Object(o)],
+            }
+        }
+        _ => return Err("无法解析识别结果（JSON 格式不符）".into()),
+    };
+
+    let mut out = Vec::new();
+    for v in arr.iter().take(MAX_RECOGNIZED_ITEMS) {
+        let Some(obj) = v.as_object() else { continue };
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("名称"))
+            .or_else(|| obj.get("food"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let grams = obj
+            .get("grams")
+            .or_else(|| obj.get("weight"))
+            .or_else(|| obj.get("克数"))
+            .and_then(loose_number)
+            .unwrap_or(100.0);
+        let grams = if grams.is_finite() { grams.clamp(1.0, 5000.0) } else { 100.0 };
+        let kcal = obj
+            .get("kcal_per_100g")
+            .or_else(|| obj.get("kcal"))
+            .or_else(|| obj.get("calories"))
+            .or_else(|| obj.get("热量"))
+            .and_then(loose_number)
+            .unwrap_or(0.0);
+        let kcal = if kcal.is_finite() && kcal > 0.0 { kcal.clamp(0.0, 9000.0) } else { 0.0 };
+        out.push(RawRecognizedItem {
+            name: name.chars().take(40).collect(),
+            grams,
+            kcal_per_100g: kcal,
+        });
+    }
+    if out.is_empty() {
+        return Err("没有识别出食物，请换一张更清晰的照片重试".into());
+    }
+    Ok(out)
+}
+
+/// Normalize a food name for matching: lowercase, drop whitespace and any
+/// bracketed suffix such as "（蒸）" so "米饭" can match "米饭（蒸）".
+pub fn normalize_food_name(s: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    for ch in s.trim().chars() {
+        match ch {
+            '（' | '(' => depth += 1,
+            '）' | ')' => depth = (depth - 1).max(0),
+            _ if depth == 0 => {
+                if !ch.is_whitespace() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Common synonyms (already normalized) → exact name of a built-in food.
+const FOOD_ALIASES: &[(&str, &str)] = &[
+    ("白米饭", "米饭（蒸）"),
+    ("大米饭", "米饭（蒸）"),
+    ("蒸米饭", "米饭（蒸）"),
+    ("白饭", "米饭（蒸）"),
+    ("煎蛋", "鸡蛋"),
+    ("煎鸡蛋", "鸡蛋"),
+    ("荷包蛋", "鸡蛋"),
+    ("水煮蛋", "鸡蛋"),
+    ("煮鸡蛋", "鸡蛋"),
+    ("茶叶蛋", "鸡蛋"),
+    ("炒鸡蛋", "鸡蛋"),
+    ("炒蛋", "鸡蛋"),
+    ("西红柿", "番茄"),
+    ("小番茄", "番茄"),
+    ("圣女果", "番茄"),
+    ("牛奶", "全脂牛奶"),
+    ("纯牛奶", "全脂牛奶"),
+    ("鲜牛奶", "全脂牛奶"),
+    ("酸奶", "无糖酸奶"),
+    ("原味酸奶", "无糖酸奶"),
+    ("含糖酸奶", "风味酸奶（含糖）"),
+    ("老酸奶", "风味酸奶（含糖）"),
+    ("燕麦", "燕麦片（干）"),
+    ("麦片", "燕麦片（干）"),
+    ("马铃薯", "土豆（蒸）"),
+    ("地瓜", "红薯（蒸）"),
+    ("番薯", "红薯（蒸）"),
+    ("白菜", "大白菜"),
+    ("娃娃菜", "大白菜"),
+    ("包菜", "卷心菜"),
+    ("圆白菜", "卷心菜"),
+    ("洋白菜", "卷心菜"),
+    ("蘑菇", "香菇（鲜）"),
+    ("鲜香菇", "香菇（鲜）"),
+    ("鸡腿", "鸡腿肉"),
+    ("琵琶腿", "鸡腿肉"),
+    ("鸡大腿", "鸡腿肉"),
+    ("鸡翅中", "鸡翅"),
+    ("鸡中翅", "鸡翅"),
+    ("鸡胸", "鸡胸肉"),
+    ("鸡胸脯肉", "鸡胸肉"),
+    ("五花肉", "猪五花肉"),
+    ("瘦肉", "猪瘦肉"),
+    ("猪肉", "猪瘦肉"),
+    ("里脊肉", "猪里脊"),
+    ("猪里脊肉", "猪里脊"),
+    ("牛排", "牛肉（瘦）"),
+    ("牛腱", "牛肉（瘦）"),
+    ("牛腱子", "牛肉（瘦）"),
+    ("鸡蛋清", "鸡蛋白"),
+    ("蛋清", "鸡蛋白"),
+    ("蛋黄", "鸡蛋黄"),
+    ("大虾", "基围虾"),
+    ("白灼虾", "基围虾"),
+    ("虾", "基围虾"),
+    ("对虾", "基围虾"),
+    ("鲑鱼", "三文鱼"),
+    ("拿铁", "拿铁咖啡"),
+    ("美式", "美式咖啡"),
+    ("黑咖啡", "美式咖啡"),
+    ("咖啡", "美式咖啡"),
+    ("冰美式", "美式咖啡"),
+    ("可口可乐", "可乐"),
+    ("百事可乐", "可乐"),
+    ("食用油", "大豆油"),
+    ("植物油", "大豆油"),
+    ("色拉油", "大豆油"),
+    ("豆油", "大豆油"),
+    ("豆腐", "北豆腐"),
+    ("老豆腐", "北豆腐"),
+    ("卤水豆腐", "北豆腐"),
+    ("内酯豆腐", "嫩豆腐"),
+    ("石膏豆腐", "嫩豆腐"),
+    ("奶酪", "切达奶酪"),
+    ("芝士", "切达奶酪"),
+    ("起司", "切达奶酪"),
+    ("芝士片", "切达奶酪"),
+    ("蛋糕", "奶油蛋糕"),
+    ("曲奇", "曲奇饼干"),
+    ("糖", "白砂糖"),
+    ("白糖", "白砂糖"),
+    ("砂糖", "白砂糖"),
+    ("粥", "白粥"),
+    ("稀饭", "白粥"),
+    ("大米粥", "白粥"),
+    ("米线", "米粉（煮）"),
+    ("汉堡包", "汉堡（牛肉）"),
+    ("泡面", "方便面（油炸）"),
+    ("橙", "橙子"),
+    ("桔子", "橘子"),
+    ("桔", "橘子"),
+    ("奇异果", "猕猴桃"),
+    ("鳄梨", "牛油果"),
+    ("提子", "葡萄"),
+    ("车厘子", "樱桃"),
+    ("全麦吐司", "全麦面包"),
+];
+
+/// Map a model-provided food name to an active food in the local library:
+/// bracket/space-insensitive exact match first, then the synonym table.
+pub fn match_food_impl(conn: &Connection, name: &str) -> Result<Option<Food>, String> {
+    let key = normalize_food_name(name);
+    if key.is_empty() {
+        return Ok(None);
+    }
+    // Active foods, most-logged first.
+    let foods = list_foods_impl(conn, None, None, None)?;
+    if let Some(f) = foods.iter().find(|f| normalize_food_name(&f.name) == key) {
+        return Ok(Some(f.clone()));
+    }
+    if let Some((_, target)) = FOOD_ALIASES.iter().find(|(k, _)| *k == key) {
+        let target_norm = normalize_food_name(target);
+        if let Some(f) = foods
+            .iter()
+            .find(|f| &f.name == target || normalize_food_name(&f.name) == target_norm)
+        {
+            return Ok(Some(f.clone()));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(deprecated)]
+fn build_http_client() -> Result<reqwest::Client, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("初始化 TLS 失败：{e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(75))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败：{e}"))
+}
+
+fn extract_error_message(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .or_else(|| v.pointer("/error/code").and_then(|m| m.as_str()))
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(|s| s.chars().take(200).collect::<String>())
+        })
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| text.trim().chars().take(200).collect())
+}
+
+/// Request body for an OpenAI-compatible chat-completions call with one image.
+/// Zhipu's newer multimodal models (GLM-4.6V / GLM-5.x) think by default; we
+/// turn thinking off for them so replies stay fast, short and JSON-only.
+/// The `thinking` field is only added for those models, since other providers
+/// may reject unknown request fields.
+pub fn build_vision_request_body(model: &str, image_base64: &str) -> serde_json::Value {
+    let m = model.to_ascii_lowercase();
+    let no_thinking = m.starts_with("glm-4.6v") || m.starts_with("glm-5") || m.starts_with("glm-4.5v");
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": RECOGNITION_PROMPT},
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{image_base64}")}}
+            ]
+        }],
+        "temperature": 0.1,
+        "max_tokens": 1200,
+        "stream": false
+    });
+    if no_thinking {
+        body["thinking"] = serde_json::json!({ "type": "disabled" });
+    }
+    body
+}
+
+/// Send the photo to an OpenAI-compatible vision endpoint and parse the reply.
+pub async fn call_vision_api(
+    base: &str,
+    model: &str,
+    api_key: &str,
+    image_base64: &str,
+) -> Result<Vec<RawRecognizedItem>, String> {
+    let url = chat_completions_url(base)?;
+    let client = build_http_client()?;
+    let body = build_vision_request_body(model, image_base64);
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                "识别请求超时，请检查网络后重试".to_string()
+            } else {
+                format!("网络请求失败：{e}。请检查网络连接，以及「设置 → 拍照识别」中的接口地址")
+            }
+        })?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| format!("读取识别结果失败：{e}"))?;
+    if !status.is_success() {
+        let msg = extract_error_message(&text);
+        let hint = match status.as_u16() {
+            401 | 403 => "（请检查 API Key 是否正确、是否已开通该模型）",
+            404 => "（请检查接口地址和模型名是否正确）",
+            429 => "（请求太频繁或免费额度已用完，请稍后再试）",
+            _ => "",
+        };
+        return Err(format!("识别服务返回错误（{}）：{}{}", status.as_u16(), msg, hint));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "识别服务返回了无法解析的内容".to_string())?;
+    let content = v
+        .pointer("/choices/0/message/content")
+        .ok_or_else(|| "识别服务返回内容缺少 choices[0].message.content".to_string())?;
+    let content_text: String = match content {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+    if content_text.trim().is_empty() {
+        let finish = v
+            .pointer("/choices/0/finish_reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        return Err(if finish == "length" {
+            "模型输出被截断，请重试".into()
+        } else {
+            "模型没有返回识别内容，请重试".into()
+        });
+    }
+    parse_recognition_content(&content_text)
+}
+
+pub async fn recognize_food_image_impl(
+    conn: &std::sync::Mutex<Connection>,
+    image_base64: &str,
+) -> Result<Vec<RecognizedItem>, String> {
+    validate_image_base64(image_base64)?;
+    let (base, model, key) = {
+        let guard = conn.lock().map_err(err)?;
+        ai_config(&guard)?
+    };
+    if key.is_empty() {
+        return Err("尚未配置 API Key，请到「设置 → 拍照识别」填写".into());
+    }
+    let raw = call_vision_api(&base, &model, &key, image_base64.trim()).await?;
+    let guard = conn.lock().map_err(err)?;
+    let mut items = Vec::with_capacity(raw.len());
+    for r in raw {
+        let matched = match_food_impl(&guard, &r.name)?;
+        items.push(RecognizedItem {
+            name: r.name,
+            grams: r.grams,
+            kcal_per_100g: r.kcal_per_100g,
+            matched,
+        });
+    }
+    Ok(items)
+}
+
 // ───────────────────────────── Tauri command wrappers ─────────────────────────────
 
 #[tauri::command]
@@ -886,4 +1349,12 @@ pub fn get_setting(state: State<'_, AppState>, key: String) -> Result<Option<Str
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<(), String> {
     set_setting_impl(&*(state.db.lock().map_err(err)?), &key, &value)
+}
+
+#[tauri::command]
+pub async fn recognize_food_image(
+    state: State<'_, AppState>,
+    image_base64: String,
+) -> Result<Vec<RecognizedItem>, String> {
+    recognize_food_image_impl(&state.db, &image_base64).await
 }

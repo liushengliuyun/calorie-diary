@@ -25,3 +25,6 @@ src-tauri/gen/android/**/tauri.properties
 Thumbs.db
 .idea/
 .vscode/
+
+# Local orchestration state
+.omc/

@@ -452,6 +452,7 @@ mod tests {
         let body = build_vision_request_body("glm-4.6v-flash", "aGVsbG8=");
         assert_eq!(body["model"], "glm-4.6v-flash");
         assert_eq!(body["thinking"]["type"], "disabled");
+        assert_eq!(body["max_tokens"], 1024);
         assert_eq!(body["stream"], false);
         assert_eq!(
             body["messages"][0]["content"][1]["image_url"]["url"],
@@ -465,8 +466,37 @@ mod tests {
 
         let other = build_vision_request_body("qwen-vl-plus", "aGVsbG8=");
         assert!(other.get("thinking").is_none());
+        assert_eq!(other["max_tokens"], 1024);
+        // GLM-4V-Flash rejects `thinking` and max_tokens > 1024 (verified against the live API).
         let old_glm = build_vision_request_body("glm-4v-flash", "aGVsbG8=");
         assert!(old_glm.get("thinking").is_none());
+        // GLM-5.x rejects `thinking: disabled`.
+        let glm5 = build_vision_request_body("glm-5.3-flash", "aGVsbG8=");
+        assert!(glm5.get("thinking").is_none());
+    }
+
+    #[test]
+    fn recognition_parses_vision_response_envelopes() {
+        // content as a plain string
+        let resp = r#"{"choices":[{"message":{"role":"assistant","content":"[{\"name\":\"米饭\",\"grams\":150,\"kcal_per_100g\":116}]"},"finish_reason":"stop"}]}"#;
+        let items = parse_vision_response(resp).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "米饭");
+        assert_eq!(items[0].grams, 150.0);
+
+        // content as an array of text parts
+        let resp2 = r#"{"choices":[{"message":{"content":[{"type":"text","text":"[{\"name\":\"苹果\",\"grams\":120,\"kcal_per_100g\":53}]"}]},"finish_reason":"stop"}]}"#;
+        let items2 = parse_vision_response(resp2).unwrap();
+        assert_eq!(items2[0].name, "苹果");
+
+        // missing content / truncated / non-JSON
+        assert!(parse_vision_response(r#"{"choices":[]}"#).is_err());
+        assert!(parse_vision_response(
+            r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#
+        )
+        .unwrap_err()
+        .contains("截断"));
+        assert!(parse_vision_response("not json").is_err());
     }
 
     #[test]

@@ -774,7 +774,7 @@ pub fn set_setting_impl(conn: &Connection, key: &str, value: &str) -> Result<(),
 // ───────────────────────────── Photo recognition (AI) ─────────────────────────────
 
 pub const DEFAULT_AI_BASE_URL: &str = "https://open.bigmodel.cn/api/paas/v4";
-pub const DEFAULT_AI_MODEL: &str = "glm-4.6v-flash";
+pub const DEFAULT_AI_MODEL: &str = "glm-4v-flash";
 const MAX_IMAGE_BASE64_LEN: usize = 8 * 1024 * 1024; // ~6 MB of image bytes
 const MAX_RECOGNIZED_ITEMS: usize = 12;
 
@@ -1116,13 +1116,15 @@ fn extract_error_message(text: &str) -> String {
 }
 
 /// Request body for an OpenAI-compatible chat-completions call with one image.
-/// Zhipu's newer multimodal models (GLM-4.6V / GLM-5.x) think by default; we
-/// turn thinking off for them so replies stay fast, short and JSON-only.
-/// The `thinking` field is only added for those models, since other providers
-/// may reject unknown request fields.
+/// `max_tokens` is kept at 1024 because GLM-4V-Flash rejects larger values
+/// (error 1210: allowed range [1, 1024]).
+/// Zhipu's GLM-4.6V / GLM-4.5V models think by default; we turn thinking off
+/// for them so replies stay fast, short and JSON-only. GLM-5.x rejects
+/// `thinking: disabled`, and other providers may reject unknown request
+/// fields, so the `thinking` field is only added for the 4.6V / 4.5V families.
 pub fn build_vision_request_body(model: &str, image_base64: &str) -> serde_json::Value {
     let m = model.to_ascii_lowercase();
-    let no_thinking = m.starts_with("glm-4.6v") || m.starts_with("glm-5") || m.starts_with("glm-4.5v");
+    let no_thinking = m.starts_with("glm-4.6v") || m.starts_with("glm-4.5v");
     let mut body = serde_json::json!({
         "model": model,
         "messages": [{
@@ -1133,7 +1135,7 @@ pub fn build_vision_request_body(model: &str, image_base64: &str) -> serde_json:
             ]
         }],
         "temperature": 0.1,
-        "max_tokens": 1200,
+        "max_tokens": 1024,
         "stream": false
     });
     if no_thinking {
@@ -1142,44 +1144,10 @@ pub fn build_vision_request_body(model: &str, image_base64: &str) -> serde_json:
     body
 }
 
-/// Send the photo to an OpenAI-compatible vision endpoint and parse the reply.
-pub async fn call_vision_api(
-    base: &str,
-    model: &str,
-    api_key: &str,
-    image_base64: &str,
-) -> Result<Vec<RawRecognizedItem>, String> {
-    let url = chat_completions_url(base)?;
-    let client = build_http_client()?;
-    let body = build_vision_request_body(model, image_base64);
-    let resp = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "识别请求超时，请检查网络后重试".to_string()
-            } else {
-                format!("网络请求失败：{e}。请检查网络连接，以及「设置 → 拍照识别」中的接口地址")
-            }
-        })?;
-    let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("读取识别结果失败：{e}"))?;
-    if !status.is_success() {
-        let msg = extract_error_message(&text);
-        let hint = match status.as_u16() {
-            401 | 403 => "（请检查 API Key 是否正确、是否已开通该模型）",
-            404 => "（请检查接口地址和模型名是否正确）",
-            429 => "（请求太频繁或免费额度已用完，请稍后再试）",
-            _ => "",
-        };
-        return Err(format!("识别服务返回错误（{}）：{}{}", status.as_u16(), msg, hint));
-    }
+/// Parse the chat-completions response envelope and its text answer.
+pub fn parse_vision_response(text: &str) -> Result<Vec<RawRecognizedItem>, String> {
     let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|_| "识别服务返回了无法解析的内容".to_string())?;
+        serde_json::from_str(text).map_err(|_| "识别服务返回了无法解析的内容".to_string())?;
     let content = v
         .pointer("/choices/0/message/content")
         .ok_or_else(|| "识别服务返回内容缺少 choices[0].message.content".to_string())?;
@@ -1204,6 +1172,71 @@ pub async fn call_vision_api(
         });
     }
     parse_recognition_content(&content_text)
+}
+
+const VISION_MAX_ATTEMPTS: u64 = 3;
+
+/// Send the photo to an OpenAI-compatible vision endpoint and parse the reply.
+/// Transient failures (HTTP 429 / 5xx, network errors) are retried up to
+/// `VISION_MAX_ATTEMPTS` times with a short backoff — free models such as
+/// GLM-4.6V-Flash frequently answer 429 code 1305 ("访问量过大") at peak times.
+pub async fn call_vision_api(
+    base: &str,
+    model: &str,
+    api_key: &str,
+    image_base64: &str,
+) -> Result<Vec<RawRecognizedItem>, String> {
+    let url = chat_completions_url(base)?;
+    let client = build_http_client()?;
+    let body = build_vision_request_body(model, image_base64);
+    let mut last_err = String::from("识别失败，请重试");
+    for attempt in 1..=VISION_MAX_ATTEMPTS {
+        let sent = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = if e.is_timeout() {
+                    "识别请求超时，请检查网络后重试".to_string()
+                } else {
+                    format!("网络请求失败：{e}。请检查网络连接，以及「设置 → 拍照识别」中的接口地址")
+                };
+                if attempt < VISION_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(800 * attempt)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        };
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| format!("读取识别结果失败：{e}"))?;
+        if status.is_success() {
+            return parse_vision_response(&text);
+        }
+        let msg = extract_error_message(&text);
+        let hint = if text.contains("1305") || text.contains("访问量过大") {
+            "（免费模型当前访问量过大；已自动重试，如仍失败请稍后再试，或在「设置 → 拍照识别」换用其它模型）"
+        } else {
+            match status.as_u16() {
+                401 | 403 => "（请检查 API Key 是否正确、是否已开通该模型）",
+                404 => "（请检查接口地址和模型名是否正确）",
+                429 => "（请求太频繁或免费额度受限，请稍后再试，或在设置里换用其它模型）",
+                _ => "",
+            }
+        };
+        last_err = format!("识别服务返回错误（{}）：{}{}", status.as_u16(), msg, hint);
+        if (status.as_u16() == 429 || status.is_server_error()) && attempt < VISION_MAX_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(1200 * attempt)).await;
+            continue;
+        }
+        return Err(last_err);
+    }
+    Err(last_err)
 }
 
 pub async fn recognize_food_image_impl(

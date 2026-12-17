@@ -7,9 +7,10 @@ import { useToast } from "../components/Toast";
 const PRESETS = [1500, 1800, 2000, 2200];
 
 const AI_BASE_DEFAULT = "https://open.bigmodel.cn/api/paas/v4";
-const AI_MODEL_DEFAULT = "glm-4.6v-flash";
+const AI_MODEL_DEFAULT = "glm-4v-flash";
 const AI_PRESETS = [
-  { key: "zhipu", label: "智谱 GLM-4.6V-Flash（免费）", base: AI_BASE_DEFAULT, model: AI_MODEL_DEFAULT },
+  { key: "zhipu-4v", label: "智谱 GLM-4V-Flash（免费·稳定）", base: AI_BASE_DEFAULT, model: "glm-4v-flash" },
+  { key: "zhipu-46v", label: "智谱 GLM-4.6V-Flash（免费·更准）", base: AI_BASE_DEFAULT, model: "glm-4.6v-flash" },
   {
     key: "dashscope",
     label: "阿里云百炼 Qwen-VL",
@@ -235,7 +236,9 @@ export function SettingsPage() {
         </button>
         <p className="hint">
           当前：{aiKey.trim() ? "已填写 API Key" : "未填写 API Key（拍照识别不可用）"} · 模型{" "}
-          {aiModel.trim() || AI_MODEL_DEFAULT}。智谱 GLM-4.6V-Flash 免费且国内直连；也可以点上面的预设换成阿里云百炼（Qwen-VL，有新人免费额度），或手动填写其它 OpenAI 兼容的视觉模型服务。
+          {aiModel.trim() || AI_MODEL_DEFAULT}。智谱 GLM-4V-Flash 免费且较稳定（默认）；GLM-4.6V-Flash
+          更新更准，但高峰期可能提示访问量过大（会自动重试几次）；也可以换成阿里云百炼（Qwen-VL，有新人免费额度）或其它 OpenAI
+          兼容的视觉模型服务。
         </p>
       </section>
 
@@ -262,7 +265,7 @@ export function SettingsPage() {
             内置食材的热量为常见参考值（参考《中国食物成分表》及 USDA），仅供日常估算；可在食材库中随时修改，或添加自己的食材和标签。
           </li>
         </ul>
-        <div className="version-line">热量日记 v1.1.0</div>
+        <div className="version-line">热量日记 v1.1.1</div>
       </section>
     </div>
   );

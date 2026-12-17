@@ -1,6 +1,6 @@
 [package]
 name = "calorie-diary"
-version = "1.1.0"
+version = "1.1.1"
 description = "热量日记 - 记录每日饮食热量"
 authors = ["CalorieDiary"]
 edition = "2021"
@@ -23,6 +23,7 @@ chrono = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "http2", "charset", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+tokio = { version = "1", default-features = false, features = ["time"] }
 
 [profile.release]
 lto = true

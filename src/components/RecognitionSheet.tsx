@@ -243,7 +243,7 @@ export function RecognitionSheet({ open, date, onClose, onDone }: Props) {
             </div>
             <p className="hint">
               照片会在本机压缩到约 1024 像素后，发送到「设置 → 拍照识别」中配置的识别服务（默认智谱
-              GLM-4.6V-Flash）。AI 估算仅供参考，份量请以实际为准。
+              GLM-4V-Flash）。AI 估算仅供参考，份量请以实际为准。
             </p>
           </div>
         )}

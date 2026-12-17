@@ -1,0 +1,27 @@
+node_modules/
+dist/
+*.local
+
+# Rust
+src-tauri/target/
+
+# Android generated build output
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/keystore.properties
+src-tauri/gen/android/*.keystore
+src-tauri/gen/android/app/keystore/
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/schemas/
+
+# Local release artifacts (APK is attached to GitHub Releases instead)
+release/
+src-tauri/gen/android/**/tauri.properties
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

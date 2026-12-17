@@ -1,0 +1,27 @@
+[package]
+name = "calorie-diary"
+version = "1.0.0"
+description = "热量日记 - 记录每日饮食热量"
+authors = ["CalorieDiary"]
+edition = "2021"
+
+[lib]
+name = "calorie_diary_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+chrono = "0.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"
